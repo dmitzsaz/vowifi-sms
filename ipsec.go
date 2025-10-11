@@ -26,6 +26,7 @@ type IPSecManager struct {
 
 type SecurityParams struct {
 	Algorithm string
+	EncAlgorithm string
 	SpiC      int
 	SpiS      int
 	PortC     int
@@ -116,7 +117,7 @@ func (i *IPSecManager) SetupIPSec(ikHex string, securityServer string) (*Securit
 	}
 	
 	if i.debug {
-		fmt.Printf("[+] Parameters IPSec: remote spi-c=%d spi-s=%d port-c=%d port-s=%d alg=%s\n", params.SpiC, params.SpiS, params.PortC, params.PortS, params.Algorithm)
+		fmt.Printf("[+] Parameters IPSec: remote spi-c=%d spi-s=%d port-c=%d port-s=%d alg=%s ealg=%s\n", params.SpiC, params.SpiS, params.PortC, params.PortS, params.Algorithm, params.EncAlgorithm)
 		fmt.Printf("[+] Local SPI: c=%d s=%d\n", params.LocalSpiC, params.LocalSpiS)
 	}
 	
@@ -411,50 +412,73 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 			fmt.Printf("[+] ESP-traffic capture enabled: file %s\n", fname)
 		}
 	} else {
-		fmt.Printf("[*] ESP capture already active: %s\n", i.CaptureFile)
+		if i.debug {
+			fmt.Printf("[*] ESP capture already active: %s\n", i.CaptureFile)
+		}
 	}
 
 	return nil
 }
 
 func ParseSecurityServer(header string) (*SecurityParams, error) {
-	// Ищем параметры ipsec-3gpp
-	re := regexp.MustCompile(`ipsec-3gpp\s*;\s*([^,]+)`)
-	matches := re.FindAllStringSubmatch(header, -1)
-	
-	if len(matches) == 0 {
+	reBlock := regexp.MustCompile(`ipsec-3gpp\s*;\s*([^,]+)`)
+	blocks := reBlock.FindAllStringSubmatch(header, -1)
+	if len(blocks) == 0 {
 		return nil, fmt.Errorf("ipsec-3gpp parameters not found")
 	}
-	
-	params := &SecurityParams{}
-	
-	// Парсим первый набор параметров
-	paramStr := matches[0][1]
-	
-	// Алгоритм
-	if m := regexp.MustCompile(`alg=([^;]+)`).FindStringSubmatch(paramStr); len(m) > 1 {
-		params.Algorithm = m[1]
+
+	reQ := regexp.MustCompile(`q=([0-9.]+)`)
+	reAlg := regexp.MustCompile(`alg=([^;]+)`)   // hmac-sha-1-96 | hmac-md5-96
+	reEalg := regexp.MustCompile(`ealg=([^;]+)`) // null | aes-cbc | des-ede3-cbc
+	reSpiC := regexp.MustCompile(`spi-c=([0-9]+)`)
+	reSpiS := regexp.MustCompile(`spi-s=([0-9]+)`)
+	rePortC := regexp.MustCompile(`port-c=([0-9]+)`)
+	rePortS := regexp.MustCompile(`port-s=([0-9]+)`)
+
+	bestQ := -1.0
+	bestAlg := ""
+	bestSpiC, bestSpiS, bestPortC, bestPortS := 0, 0, 0, 0
+
+	for _, m := range blocks {
+		s := m[1]
+		q := 1.0
+		if mq := reQ.FindStringSubmatch(s); len(mq) > 1 {
+			if v, err := strconv.ParseFloat(mq[1], 64); err == nil { q = v }
+		}
+		alg := ""
+		if ma := reAlg.FindStringSubmatch(s); len(ma) > 1 { alg = strings.TrimSpace(ma[1]) }
+		ealg := ""
+		if me := reEalg.FindStringSubmatch(s); len(me) > 1 { ealg = strings.ToLower(strings.TrimSpace(me[1])) }
+		spiC, spiS, portC, portS := 0, 0, 0, 0
+		if sc := reSpiC.FindStringSubmatch(s); len(sc) > 1 { spiC, _ = strconv.Atoi(sc[1]) }
+		if ss := reSpiS.FindStringSubmatch(s); len(ss) > 1 { spiS, _ = strconv.Atoi(ss[1]) }
+		if pc := rePortC.FindStringSubmatch(s); len(pc) > 1 { portC, _ = strconv.Atoi(pc[1]) }
+		if ps := rePortS.FindStringSubmatch(s); len(ps) > 1 { portS, _ = strconv.Atoi(ps[1]) }
+
+		if spiC > 0 && spiS > 0 && portC > 0 && portS > 0 && (ealg == "null" || ealg == "cipher_null") {
+			if q > bestQ {
+				bestQ = q
+				bestAlg = alg
+				bestSpiC, bestSpiS, bestPortC, bestPortS = spiC, spiS, portC, portS
+			}
+		}
 	}
-	
-	// SPI-C
-	if m := regexp.MustCompile(`spi-c=(\d+)`).FindStringSubmatch(paramStr); len(m) > 1 {
-		params.SpiC, _ = strconv.Atoi(m[1])
+
+	if bestQ < 0 {
+		return nil, fmt.Errorf("no ipsec-3gpp candidate with ealg=null and full SPI/ports")
 	}
-	
-	// SPI-S
-	if m := regexp.MustCompile(`spi-s=(\d+)`).FindStringSubmatch(paramStr); len(m) > 1 {
-		params.SpiS, _ = strconv.Atoi(m[1])
+
+	out := &SecurityParams{}
+	switch bestAlg {
+	case "hmac-sha-1-96", "hmac-md5-96":
+		out.Algorithm = bestAlg
+	default:
+		out.Algorithm = "hmac-sha-1-96"
 	}
-	
-	// Port-C
-	if m := regexp.MustCompile(`port-c=(\d+)`).FindStringSubmatch(paramStr); len(m) > 1 {
-		params.PortC, _ = strconv.Atoi(m[1])
-	}
-	
-	// Port-S
-	if m := regexp.MustCompile(`port-s=(\d+)`).FindStringSubmatch(paramStr); len(m) > 1 {
-		params.PortS, _ = strconv.Atoi(m[1])
-	}
-	
-	return params, nil
+	out.SpiC = bestSpiC
+	out.SpiS = bestSpiS
+	out.PortC = bestPortC
+	out.PortS = bestPortS
+	out.EncAlgorithm = "null"
+	return out, nil
 }
