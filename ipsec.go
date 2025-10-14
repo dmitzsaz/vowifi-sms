@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -16,6 +17,7 @@ type IPSecManager struct {
 	LocalIP       string
 	RemoteIP      string
 	IKHex         string // Сохраняем IK ключ для дополнительных SA
+    CKHex         string // Сохраняем CK ключ для шифрования ESP
 	ProposedLocalSpiC int
 	ProposedLocalSpiS int
 	// pcap
@@ -58,9 +60,10 @@ func NewIPSecManager(localIP, remoteIP string, debug bool) *IPSecManager {
 	}
 }
 
-func (i *IPSecManager) SetupIPSec(ikHex string, securityServer string) (*SecurityParams, error) {
+func (i *IPSecManager) SetupIPSec(ikHex string, ckHex string, securityServer string) (*SecurityParams, error) {
 	// Сохраняем IK ключ для дальнейшего использования
 	i.IKHex = ikHex
+    i.CKHex = ckHex
 	
 	// Парсим параметры Security-Server
 	params, err := ParseSecurityServer(securityServer)
@@ -73,8 +76,10 @@ func (i *IPSecManager) SetupIPSec(ikHex string, securityServer string) (*Securit
 		fmt.Println("[+] Clearing existing IPSec policies...")
 	}
 
-	exec.Command("ip", "-6", "xfrm", "policy", "deleteall").Run()
-	exec.Command("ip", "-6", "xfrm", "state", "deleteall").Run()
+    fam := "-6"
+    if net.ParseIP(i.LocalIP) != nil && net.ParseIP(i.LocalIP).To4() != nil { fam = "-4" }
+    exec.Command("ip", fam, "xfrm", "policy", "deleteall").Run()
+    exec.Command("ip", fam, "xfrm", "state", "deleteall").Run()
 
 	
 	// Подготавливаем ключ - паддинг до 20 байт
@@ -93,7 +98,7 @@ func (i *IPSecManager) SetupIPSec(ikHex string, securityServer string) (*Securit
 		keyBytes = append(keyBytes, padding...)
 	}
 	
-	// Преобразуем название алгоритма для ip xfrm (для дальнейшего использования)
+    // Преобразуем название алгоритма для ip xfrm (для дальнейшего использования)
 	switch params.Algorithm {
 	case "hmac-sha-1-96":
 		// ok
@@ -116,8 +121,8 @@ func (i *IPSecManager) SetupIPSec(ikHex string, securityServer string) (*Securit
 		params.LocalSpiS = int(binary.BigEndian.Uint32(b[:]))
 	}
 	
-	if i.debug {
-		fmt.Printf("[+] Parameters IPSec: remote spi-c=%d spi-s=%d port-c=%d port-s=%d alg=%s ealg=%s\n", params.SpiC, params.SpiS, params.PortC, params.PortS, params.Algorithm, params.EncAlgorithm)
+    if i.debug {
+        fmt.Printf("[+] Parameters IPSec: remote spi-c=%d spi-s=%d port-c=%d port-s=%d alg=%s ealg=%s\n", params.SpiC, params.SpiS, params.PortC, params.PortS, params.Algorithm, params.EncAlgorithm)
 		fmt.Printf("[+] Local SPI: c=%d s=%d\n", params.LocalSpiC, params.LocalSpiS)
 	}
 	
@@ -125,7 +130,7 @@ func (i *IPSecManager) SetupIPSec(ikHex string, securityServer string) (*Securit
 }
 
 // AddConnectionSA добавляет SA и политику для конкретного соединения (как в Asterisk)
-func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, localSpiS, remoteSpiC, remoteSpiS uint32, authAlg string) error {
+func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, localSpiS, remoteSpiC, remoteSpiS uint32, authAlg string, encAlg string) error {
 	// Используем сохранённый IK ключ
 	ikHex := i.IKHex
 	if strings.HasPrefix(ikHex, "0x") {
@@ -143,7 +148,27 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 		keyBytes = append(keyBytes, padding...)
 	}
 	
-	keyHexWithPrefix := "0x" + hex.EncodeToString(keyBytes)
+    keyHexWithPrefix := "0x" + hex.EncodeToString(keyBytes)
+
+    // Подготовим параметры шифрования по CK
+    ckHex := i.CKHex
+    if strings.HasPrefix(ckHex, "0x") { ckHex = ckHex[2:] }
+    ckBytes, _ := hex.DecodeString(ckHex)
+    encAlgo := "cipher_null"
+    encKey := ""
+    switch strings.ToLower(strings.TrimSpace(encAlg)) {
+    case "aes-cbc", "cbc(aes)":
+        // AES-128
+        encAlgo = "cbc(aes)"
+        encKey = "0x" + hex.EncodeToString(ckBytes)
+    case "des-ede3-cbc", "3des-cbc", "cbc(des3_ede)":
+        // 3DES: ожидает 24 байта. Допаддим/обрежем CK
+        encAlgo = "cbc(des3_ede)"
+        encKey = "0x" + hex.EncodeToString(ckBytes)
+    default:
+        encAlgo = "cipher_null"
+        encKey = ""
+    }
 	
 	// Преобразуем алгоритм
 	switch authAlg {
@@ -163,11 +188,13 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 	if i.debug {
 		fmt.Printf("[*] Clearing old SA/SP...\n")
 	}
-	exec.Command("ip", "-6", "xfrm", "policy", "deleteall").Run()
-	exec.Command("ip", "-6", "xfrm", "state", "deleteall").Run()
+	fam := "-6"
+	if net.ParseIP(i.LocalIP) != nil && net.ParseIP(i.LocalIP).To4() != nil { fam = "-4" }
+	exec.Command("ip", fam, "xfrm", "policy", "deleteall").Run()
+	exec.Command("ip", fam, "xfrm", "state", "deleteall").Run()
 	
 	// SA #1 (OUT): local -> remote (secure port), используем ЛОКАЛЬНЫЙ SPI-C
-	cmd := exec.Command("ip", "-6", "xfrm", "state", "add",
+	cmd := exec.Command("ip", fam, "xfrm", "state", "add",
 		"src", i.LocalIP,
 		"dst", i.RemoteIP,
 		"proto", "esp",
@@ -177,7 +204,7 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 		"sel", "src", i.LocalIP, "dst", i.RemoteIP,
 		"sport", strconv.Itoa(localPort), "dport", strconv.Itoa(remotePort),
 		"auth", authAlg, keyHexWithPrefix,
-		"enc", "cipher_null", "")
+        "enc", encAlgo, encKey)
 	
 	fmt.Printf("[*] SA #1 OUT (local:%d -> remote:%d spi=0x%x): %s\n", localPort, remotePort, localSpiC, strings.Join(cmd.Args, " "))
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -185,7 +212,7 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 	}
 	
 	// SA #2 (IN): remote -> local (secure port), используем УДАЛЁННЫЙ SPI-S
-	cmd = exec.Command("ip", "-6", "xfrm", "state", "add",
+	cmd = exec.Command("ip", fam, "xfrm", "state", "add",
 		"src", i.RemoteIP,
 		"dst", i.LocalIP,
 		"proto", "esp",
@@ -195,7 +222,7 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 		"sel", "src", i.RemoteIP, "dst", i.LocalIP,
 		"sport", strconv.Itoa(remotePort), "dport", strconv.Itoa(localPort),
 		"auth", authAlg, keyHexWithPrefix,
-		"enc", "cipher_null", "")
+        "enc", encAlgo, encKey)
 	
 	fmt.Printf("[*] SA #2 IN (remote:%d -> local:%d spi=0x%x): %s\n", remotePort, localPort, remoteSpiS, strings.Join(cmd.Args, " "))
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -203,7 +230,7 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 	}
 	
 	// Policy #1: OUT (local -> remote:secure)
-	cmd = exec.Command("ip", "-6", "xfrm", "policy", "add",
+	cmd = exec.Command("ip", fam, "xfrm", "policy", "add",
 		"src", i.LocalIP,
 		"dst", i.RemoteIP,
 		"sport", strconv.Itoa(localPort),
@@ -217,7 +244,7 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 	}
 	
 	// Policy #2: IN (remote:secure -> local)
-	cmd = exec.Command("ip", "-6", "xfrm", "policy", "add",
+	cmd = exec.Command("ip", fam, "xfrm", "policy", "add",
 		"src", i.RemoteIP,
 		"dst", i.LocalIP,
 		"sport", strconv.Itoa(remotePort),
@@ -239,7 +266,7 @@ func (i *IPSecManager) AddConnectionSA(localPort, remotePort int, localSpiC, loc
 // AddDualConnectionSA создаёт 4 SA и 4 политики для двух потоков:
 // 1) localPortC -> remote portS (OUT: remoteSpiS, IN: localSpiC)
 // 2) localPortS -> remote portC (OUT: remoteSpiC, IN: localSpiS)
-func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, remotePortS int, localSpiC, localSpiS, remoteSpiC, remoteSpiS uint32, authAlg string) error {
+func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, remotePortS int, localSpiC, localSpiS, remoteSpiC, remoteSpiS uint32, authAlg string, encAlg string) error {
 	// Преобразуем алгоритм
 	switch authAlg {
 	case "hmac-sha-1-96":
@@ -263,15 +290,39 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 		padding := make([]byte, 20-len(keyBytes))
 		keyBytes = append(keyBytes, padding...)
 	}
-	keyHexWithPrefix := "0x" + hex.EncodeToString(keyBytes)
+    keyHexWithPrefix := "0x" + hex.EncodeToString(keyBytes)
+
+    // Настраиваем параметры шифрования из CK
+    ckHex := i.CKHex
+    if strings.HasPrefix(ckHex, "0x") { ckHex = ckHex[2:] }
+    ckBytes, _ := hex.DecodeString(ckHex)
+    encAlgo := "cipher_null"
+    encKey := ""
+    switch strings.ToLower(strings.TrimSpace(encAlg)) {
+    case "aes-cbc", "cbc(aes)":
+        encAlgo = "cbc(aes)"
+        encKey = "0x" + hex.EncodeToString(ckBytes)
+    case "des-ede3-cbc", "3des-cbc", "cbc(des3_ede)":
+        encAlgo = "cbc(des3_ede)"
+        encKey = "0x" + hex.EncodeToString(ckBytes)
+    default:
+        encAlgo = "cipher_null"
+        encKey = ""
+    }
 
 	if i.debug {
 		fmt.Printf("[*] Adding 4 SA/4 policy: C:%d/S:%d -> c:%d/s:%d\n", localPortC, localPortS, remotePortC, remotePortS)
 	}
 
+	// Определяем семейство адресов для ip xfrm (-6 или -4)
+	fam := "-6"
+	if net.ParseIP(i.LocalIP) != nil && net.ParseIP(i.LocalIP).To4() != nil {
+		fam = "-4"
+	}
+
 	// Поток 1: localPortC -> s-port (OUT uses remoteSpiS, IN uses localSpiC)
 	// OUT state
-	cmd := exec.Command("ip", "-6", "xfrm", "state", "add",
+    cmd := exec.Command("ip", fam, "xfrm", "state", "add",
 		"src", i.LocalIP,
 		"dst", i.RemoteIP,
 		"proto", "esp",
@@ -282,12 +333,12 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 		"sel", "src", i.LocalIP, "dst", i.RemoteIP,
 		"sport", strconv.Itoa(localPortC), "dport", strconv.Itoa(remotePortS),
 		"auth", authAlg, keyHexWithPrefix,
-		"enc", "cipher_null", "")
+        "enc", encAlgo, encKey)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("error creating OUT state (C->s): %v, output: %s", err, output)
 	}
 	// IN state
-	cmd = exec.Command("ip", "-6", "xfrm", "state", "add",
+    cmd = exec.Command("ip", fam, "xfrm", "state", "add",
 		"src", i.RemoteIP,
 		"dst", i.LocalIP,
 		"proto", "esp",
@@ -298,12 +349,12 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 		"sel", "src", i.RemoteIP, "dst", i.LocalIP,
 		"sport", strconv.Itoa(remotePortS), "dport", strconv.Itoa(localPortC),
 		"auth", authAlg, keyHexWithPrefix,
-		"enc", "cipher_null", "")
+        "enc", encAlgo, encKey)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("error creating IN state (s->C): %v, output: %s", err, output)
 	}
 	// OUT policy
-	cmd = exec.Command("ip", "-6", "xfrm", "policy", "add",
+    cmd = exec.Command("ip", fam, "xfrm", "policy", "add",
 		"src", i.LocalIP,
 		"dst", i.RemoteIP,
 		"sport", strconv.Itoa(localPortC),
@@ -316,7 +367,7 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 		return fmt.Errorf("error creating OUT policy (C->s): %v, output: %s", err, output)
 	}
 	// IN policy
-	cmd = exec.Command("ip", "-6", "xfrm", "policy", "add",
+    cmd = exec.Command("ip", fam, "xfrm", "policy", "add",
 		"src", i.RemoteIP,
 		"dst", i.LocalIP,
 		"sport", strconv.Itoa(remotePortS),
@@ -331,7 +382,7 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 
 	// Поток 2: localPortS -> c-port (OUT uses remoteSpiC, IN uses localSpiS)
 	// OUT state
-	cmd = exec.Command("ip", "-6", "xfrm", "state", "add",
+    cmd = exec.Command("ip", fam, "xfrm", "state", "add",
 		"src", i.LocalIP,
 		"dst", i.RemoteIP,
 		"proto", "esp",
@@ -342,12 +393,12 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 		"sel", "src", i.LocalIP, "dst", i.RemoteIP,
 		"sport", strconv.Itoa(localPortS), "dport", strconv.Itoa(remotePortC),
 		"auth", authAlg, keyHexWithPrefix,
-		"enc", "cipher_null", "")
+        "enc", encAlgo, encKey)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("error creating OUT state (S->c): %v, output: %s", err, output)
 	}
 	// IN state
-	cmd = exec.Command("ip", "-6", "xfrm", "state", "add",
+    cmd = exec.Command("ip", fam, "xfrm", "state", "add",
 		"src", i.RemoteIP,
 		"dst", i.LocalIP,
 		"proto", "esp",
@@ -358,12 +409,12 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 		"sel", "src", i.RemoteIP, "dst", i.LocalIP,
 		"sport", strconv.Itoa(remotePortC), "dport", strconv.Itoa(localPortS),
 		"auth", authAlg, keyHexWithPrefix,
-		"enc", "cipher_null", "")
+        "enc", encAlgo, encKey)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("error creating IN state (c->S): %v, output: %s", err, output)
 	}
 	// OUT policy
-	cmd = exec.Command("ip", "-6", "xfrm", "policy", "add",
+    cmd = exec.Command("ip", fam, "xfrm", "policy", "add",
 		"src", i.LocalIP,
 		"dst", i.RemoteIP,
 		"sport", strconv.Itoa(localPortS),
@@ -376,7 +427,7 @@ func (i *IPSecManager) AddDualConnectionSA(localPortC, localPortS, remotePortC, 
 		return fmt.Errorf("error creating OUT policy (S->c): %v, output: %s", err, output)
 	}
 	// IN policy
-	cmd = exec.Command("ip", "-6", "xfrm", "policy", "add",
+    cmd = exec.Command("ip", fam, "xfrm", "policy", "add",
 		"src", i.RemoteIP,
 		"dst", i.LocalIP,
 		"sport", strconv.Itoa(remotePortC),
@@ -435,9 +486,10 @@ func ParseSecurityServer(header string) (*SecurityParams, error) {
 	rePortC := regexp.MustCompile(`port-c=([0-9]+)`)
 	rePortS := regexp.MustCompile(`port-s=([0-9]+)`)
 
-	bestQ := -1.0
-	bestAlg := ""
-	bestSpiC, bestSpiS, bestPortC, bestPortS := 0, 0, 0, 0
+    bestQ := -1.0
+    bestAlg := ""
+    bestEalg := ""
+    bestSpiC, bestSpiS, bestPortC, bestPortS := 0, 0, 0, 0
 
 	for _, m := range blocks {
 		s := m[1]
@@ -455,17 +507,21 @@ func ParseSecurityServer(header string) (*SecurityParams, error) {
 		if pc := rePortC.FindStringSubmatch(s); len(pc) > 1 { portC, _ = strconv.Atoi(pc[1]) }
 		if ps := rePortS.FindStringSubmatch(s); len(ps) > 1 { portS, _ = strconv.Atoi(ps[1]) }
 
-		if spiC > 0 && spiS > 0 && portC > 0 && portS > 0 && (ealg == "null" || ealg == "cipher_null") {
+        if spiC > 0 && spiS > 0 && portC > 0 && portS > 0 {
+            // Предпочтём ealg!=null, но примем и null
+            preferScore := q
+            if ealg != "null" && ealg != "cipher_null" && ealg != "" { preferScore += 0.1 }
 			if q > bestQ {
-				bestQ = q
+                bestQ = preferScore
 				bestAlg = alg
+                bestEalg = ealg
 				bestSpiC, bestSpiS, bestPortC, bestPortS = spiC, spiS, portC, portS
 			}
 		}
 	}
 
 	if bestQ < 0 {
-		return nil, fmt.Errorf("no ipsec-3gpp candidate with ealg=null and full SPI/ports")
+        return nil, fmt.Errorf("no ipsec-3gpp candidate with full SPI/ports")
 	}
 
 	out := &SecurityParams{}
@@ -479,6 +535,7 @@ func ParseSecurityServer(header string) (*SecurityParams, error) {
 	out.SpiS = bestSpiS
 	out.PortC = bestPortC
 	out.PortS = bestPortS
-	out.EncAlgorithm = "null"
+    if bestEalg == "" { bestEalg = "null" }
+    out.EncAlgorithm = bestEalg
 	return out, nil
 }

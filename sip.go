@@ -49,6 +49,30 @@ type SIPClient struct {
 	debug          bool
 }
 
+// ipIsV6 returns true if LocalIP is IPv6.
+func (c *SIPClient) ipIsV6() bool {
+    ip := net.ParseIP(c.LocalIP)
+    return ip != nil && ip.To4() == nil
+}
+
+// tcpNetwork returns "tcp6" for IPv6 and "tcp4" for IPv4.
+func (c *SIPClient) tcpNetwork() string {
+    if c.ipIsV6() { return "tcp6" }
+    return "tcp4"
+}
+
+// udpNetwork returns "udp6" for IPv6 and "udp4" for IPv4.
+func (c *SIPClient) udpNetwork() string {
+    if c.ipIsV6() { return "udp6" }
+    return "udp4"
+}
+
+// hostForSip returns host formatted for SIP header (with [..] for IPv6).
+func (c *SIPClient) hostForSip() string {
+    if c.ipIsV6() { return "[" + c.LocalIP + "]" }
+    return c.LocalIP
+}
+
 // ShouldUseTCP returns true if Service-Route explicitly requests transport=tcp
 func (c *SIPClient) ShouldUseTCP() bool {
     sr := strings.ToLower(strings.TrimSpace(c.ServiceRoute))
@@ -99,7 +123,7 @@ func (c *SIPClient) Connect() error {
 
 	laddr := &net.TCPAddr{IP: net.ParseIP(c.LocalIP)}
 	d := net.Dialer{LocalAddr: laddr, Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := d.Dial("tcp6", c.RemoteAddr)
+    conn, err := d.Dial(c.tcpNetwork(), c.RemoteAddr)
 	if err != nil {
 		return fmt.Errorf("error connecting to P-CSCF (TCP): %v", err)
 	}
@@ -126,23 +150,27 @@ func (c *SIPClient) SendInitialRegister() error {
 	
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("REGISTER %s SIP/2.0\r\n", uri))
-	sb.WriteString(fmt.Sprintf("Via: SIP/2.0/TCP [%s]:%d;rport;branch=%s;alias\r\n", c.LocalIP, c.LocalPort, c.Branch))
+    sb.WriteString(fmt.Sprintf("Via: SIP/2.0/TCP %s:%d;rport;branch=%s;alias\r\n", c.hostForSip(), c.LocalPort, c.Branch))
 	sb.WriteString(fmt.Sprintf("From: <sip:%s>;tag=%s\r\n", username, c.Tag))
 	sb.WriteString(fmt.Sprintf("To: <sip:%s>\r\n", username))
 	sb.WriteString(fmt.Sprintf("Call-ID: %s\r\n", c.CallID))
 	sb.WriteString(fmt.Sprintf("CSeq: %d REGISTER\r\n", c.CSeq))
-	sb.WriteString(fmt.Sprintf("Contact: <sip:%s@[%s]:%d>;+g.3gpp.srvcc-alert;+g.3gpp.mid-call;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\";audio;+sip.instance=\"<urn:gsma:imei:%s>\";+g.3gpp.accesstype=\"wlan1\";+g.3gpp.smsip\r\n", c.ContactID, c.LocalIP, c.LocalPort, imei))
+    sb.WriteString(fmt.Sprintf("Contact: <sip:%s@%s:%d>;+g.3gpp.srvcc-alert;+g.3gpp.mid-call;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\";audio;+sip.instance=\"<urn:gsma:imei:%s>\";+g.3gpp.accesstype=\"wlan1\";+g.3gpp.smsip\r\n", c.ContactID, c.hostForSip(), c.LocalPort, imei))
 	sb.WriteString("Expires: 600000\r\n")
-	sb.WriteString("Allow: OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, REFER, INFO, MESSAGE\r\n")
+	sb.WriteString("Allow: ACK,BYE,CANCEL,INFO,INVITE,MESSAGE,NOTIFY,OPTIONS,PRACK,REFER,UPDATE\r\n")
 	sb.WriteString("Require: sec-agree\r\n")
 	sb.WriteString("Proxy-Require: sec-agree\r\n")
 	sb.WriteString("Supported: path, sec-agree, 100rel, replaces\r\n")
-	sb.WriteString(fmt.Sprintf("Authorization: Digest uri=\"%s\",username=\"%s\",response=\"\",realm=\"%s\",nonce=\"\"\r\n", uri, username, realm))
+	sb.WriteString(fmt.Sprintf("Authorization: Digest uri=\"%s\",username=\"%s\",algorithm=AKAv1-MD5,response=\"\",realm=\"%s\",nonce=\"\"\r\n", uri, username, realm))
 	// Предлагаем свои локальные SPI и локальные порты уже в первом REGISTER
 	if initialLocalPortC == 0 { initialLocalPortC = c.LocalPort }
 	if initialLocalPortS == 0 { initialLocalPortS = c.LocalPort + 1 }
-	sb.WriteString(fmt.Sprintf("Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d\r\n",
+	// Предложим варианты с шифрованием (aes-cbc) и без (null)
+	sb.WriteString(fmt.Sprintf("Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d, ",
 		initialLocalSpiC, initialLocalSpiS, initialLocalPortC, initialLocalPortS))
+	sb.WriteString(fmt.Sprintf("ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d\r\n",
+		initialLocalSpiC, initialLocalSpiS, initialLocalPortC, initialLocalPortS))
+
 	sb.WriteString("Max-Forwards: 70\r\n")
 	sb.WriteString("User-Agent: iOS/18.7 iPhone\r\n")
 	sb.WriteString("Content-Length: 0\r\n")
@@ -196,11 +224,11 @@ func (c *SIPClient) SendAuthenticatedRegister(authParams *AuthParams, akaRespons
 	
 	// Создаём 4 SA/4 policy как в Asterisk
 	if ipsecMgr != nil && secParams != nil {
-		if err := ipsecMgr.AddDualConnectionSA(
+        if err := ipsecMgr.AddDualConnectionSA(
 			secureLocalPort, secureLocalPort2,
 			cport, securePort,
 			uint32(secParams.LocalSpiC), uint32(secParams.LocalSpiS),
-			uint32(secParams.SpiC), uint32(secParams.SpiS), secParams.Algorithm,
+            uint32(secParams.SpiC), uint32(secParams.SpiS), secParams.Algorithm, secParams.EncAlgorithm,
 		); err != nil {
 			return fmt.Errorf("error AddDualConnectionSA: %v", err)
 		}
@@ -209,7 +237,7 @@ func (c *SIPClient) SendAuthenticatedRegister(authParams *AuthParams, akaRespons
     if c.UDPConnC == nil {
         bindPortC := secureLocalPort // c-port = локальный порт TCP
         laddrC := &net.UDPAddr{IP: net.ParseIP(c.LocalIP), Port: bindPortC}
-        udpConnC, err := net.ListenUDP("udp6", laddrC)
+        udpConnC, err := net.ListenUDP(c.udpNetwork(), laddrC)
         if err != nil {
             return fmt.Errorf("error opening UDP c-port: %v", err)
         }
@@ -221,7 +249,7 @@ func (c *SIPClient) SendAuthenticatedRegister(authParams *AuthParams, akaRespons
         bindPortS := secureLocalPort2
         if initialLocalPortS != 0 { bindPortS = initialLocalPortS }
         laddrS := &net.UDPAddr{IP: net.ParseIP(c.LocalIP), Port: bindPortS}
-        udpConnS, err := net.ListenUDP("udp6", laddrS)
+        udpConnS, err := net.ListenUDP(c.udpNetwork(), laddrS)
         if err != nil {
             return fmt.Errorf("error opening UDP s-port: %v", err)
         }
@@ -234,8 +262,8 @@ func (c *SIPClient) SendAuthenticatedRegister(authParams *AuthParams, akaRespons
 		fmt.Printf("[*] Creating secure TCP to %s\n", remoteSecure)
 	}
 	laddr := &net.TCPAddr{IP: net.ParseIP(c.LocalIP), Port: secureLocalPort}
-	d := net.Dialer{LocalAddr: laddr, Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	secureConn, err := d.Dial("tcp6", remoteSecure)
+    d := net.Dialer{LocalAddr: laddr, Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+    secureConn, err := d.Dial(c.tcpNetwork(), remoteSecure)
 	if err != nil {
 		return fmt.Errorf("error opening secure TCP: %v", err)
 	}
@@ -244,8 +272,8 @@ func (c *SIPClient) SendAuthenticatedRegister(authParams *AuthParams, akaRespons
 	// Открываем второй TCP к c-port (не обязательно)
 	remoteC := net.JoinHostPort(host, strconv.Itoa(cport))
 	laddr2 := &net.TCPAddr{IP: net.ParseIP(c.LocalIP), Port: secureLocalPort2}
-	d2 := net.Dialer{LocalAddr: laddr2, Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	connC, errC := d2.Dial("tcp6", remoteC)
+    d2 := net.Dialer{LocalAddr: laddr2, Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+    connC, errC := d2.Dial(c.tcpNetwork(), remoteC)
 	if errC == nil {
 		if tcpConn2, ok := connC.(*net.TCPConn); ok { tcpConn2.SetNoDelay(true) }
 		if c.debug {
@@ -265,12 +293,12 @@ func (c *SIPClient) SendAuthenticatedRegister(authParams *AuthParams, akaRespons
 	// Формируем REGISTER
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("REGISTER %s SIP/2.0\r\n", uri))
-	sb.WriteString(fmt.Sprintf("Via: SIP/2.0/TCP [%s]:%d;rport;branch=%s;alias\r\n", c.LocalIP, c.LocalPort, c.Branch))
+    sb.WriteString(fmt.Sprintf("Via: SIP/2.0/TCP %s:%d;rport;branch=%s;alias\r\n", c.hostForSip(), c.LocalPort, c.Branch))
 	sb.WriteString(fmt.Sprintf("From: <sip:%s>;tag=%s\r\n", username, c.Tag))
 	sb.WriteString(fmt.Sprintf("To: <sip:%s>\r\n", username))
 	sb.WriteString(fmt.Sprintf("Call-ID: %s\r\n", c.CallID))
 	sb.WriteString(fmt.Sprintf("CSeq: %d REGISTER\r\n", c.CSeq))
-	sb.WriteString(fmt.Sprintf("Contact: <sip:%s@[%s]:%d>;+g.3gpp.srvcc-alert;+g.3gpp.mid-call;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\";audio;+sip.instance=\"<urn:gsma:imei:%s>\";+g.3gpp.accesstype=\"wlan1\";+g.3gpp.smsip\r\n", c.ContactID, c.LocalIP, secureLocalPort2, imei))
+    sb.WriteString(fmt.Sprintf("Contact: <sip:%s@%s:%d>;+g.3gpp.srvcc-alert;+g.3gpp.mid-call;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\";audio;+sip.instance=\"<urn:gsma:imei:%s>\";+g.3gpp.accesstype=\"wlan1\";+g.3gpp.smsip\r\n", c.ContactID, c.hostForSip(), secureLocalPort2, imei))
 	sb.WriteString("Expires: 600000\r\n")
 	sb.WriteString("Allow: OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, REFER, INFO, MESSAGE\r\n")
 	sb.WriteString("Require: sec-agree\r\n")
@@ -282,7 +310,10 @@ func (c *SIPClient) SendAuthenticatedRegister(authParams *AuthParams, akaRespons
 	sb.WriteString("Connection: keep-alive\r\n")
 	if authParams.ServiceRoute != "" { sb.WriteString(fmt.Sprintf("Route: %s\r\n", authParams.ServiceRoute)) }
 	// Указываем локальные SPI и заранее выбранные локальные порты
-	sb.WriteString(fmt.Sprintf("Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d\r\n",
+	// Предложим варианты с шифрованием (aes-cbc) и без (null)
+	sb.WriteString(fmt.Sprintf("Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d, ",
+		secParams.LocalSpiC, secParams.LocalSpiS, secureLocalPort, secureLocalPort2))
+	sb.WriteString(fmt.Sprintf("ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d\r\n",
 		secParams.LocalSpiC, secParams.LocalSpiS, secureLocalPort, secureLocalPort2))
 	sb.WriteString(fmt.Sprintf("Security-Verify: %s\r\n", authParams.SecurityServer))
 	sb.WriteString("P-Access-Network-Info: IEEE-802.11; i-wlan-node-id=fffffffffffffff\r\n")
@@ -359,10 +390,10 @@ func (c *SIPClient) SendSubscribeReg(expires int) error {
     var sb strings.Builder
     sb.WriteString(fmt.Sprintf("SUBSCRIBE %s SIP/2.0\r\n", reqURI))
     if useTCP {
-        sb.WriteString(fmt.Sprintf("Via: SIP/2.0/TCP [%s]:%d;rport;branch=%s;alias\r\n", c.LocalIP, c.LocalPort, c.Branch))
+        sb.WriteString(fmt.Sprintf("Via: SIP/2.0/TCP %s:%d;rport;branch=%s;alias\r\n", c.hostForSip(), c.LocalPort, c.Branch))
     } else {
         // UDP path uses s-port for Via
-        sb.WriteString(fmt.Sprintf("Via: SIP/2.0/UDP [%s]:%d;rport\r\n", c.LocalIP, c.UDPConnS.LocalAddr().(*net.UDPAddr).Port))
+        sb.WriteString(fmt.Sprintf("Via: SIP/2.0/UDP %s:%d;rport\r\n", c.hostForSip(), c.UDPConnS.LocalAddr().(*net.UDPAddr).Port))
     }
 	sb.WriteString(fmt.Sprintf("From: <sip:%s>;tag=%s\r\n", newUsername, fromTag))
 	sb.WriteString(fmt.Sprintf("To: <sip:%s>\r\n", newUsername))
@@ -370,9 +401,9 @@ func (c *SIPClient) SendSubscribeReg(expires int) error {
 	sb.WriteString(fmt.Sprintf("CSeq: %d SUBSCRIBE\r\n", c.CSeq))
     // Контакт с идентификатором инстанса устройства
     if useTCP {
-        sb.WriteString(fmt.Sprintf("Contact: <sip:%s@[%s]:%d;transport=TCP>;+sip.instance=\"<urn:gsma:imei:%s>\"\r\n", c.ContactID, c.LocalIP, c.LocalPort, imei))
+        sb.WriteString(fmt.Sprintf("Contact: <sip:%s@%s:%d;transport=TCP>;+sip.instance=\"<urn:gsma:imei:%s>\"\r\n", c.ContactID, c.hostForSip(), c.LocalPort, imei))
     } else {
-        sb.WriteString(fmt.Sprintf("Contact: <sip:%s@[%s]:%d;transport=UDP>;+sip.instance=\"<urn:gsma:imei:%s>\"\r\n", c.ContactID, c.LocalIP, c.UDPConnS.LocalAddr().(*net.UDPAddr).Port, imei))
+        sb.WriteString(fmt.Sprintf("Contact: <sip:%s@%s:%d;transport=UDP>;+sip.instance=\"<urn:gsma:imei:%s>\"\r\n", c.ContactID, c.hostForSip(), c.UDPConnS.LocalAddr().(*net.UDPAddr).Port, imei))
     }
 	// Заголовки для подписки на регистр
 	sb.WriteString(fmt.Sprintf("Expires: %d\r\n", expires))
@@ -393,7 +424,11 @@ func (c *SIPClient) SendSubscribeReg(expires int) error {
     if c.ServiceRoute != "" {
         sb.WriteString(fmt.Sprintf("Route: %s\r\n", c.ServiceRoute))
     } else {
-        sb.WriteString(fmt.Sprintf("Route: <sip:[%s]:%d;lr>\r\n", remoteIP.String(), remotePortS))
+        if remoteIP.To4() == nil {
+            sb.WriteString(fmt.Sprintf("Route: <sip:[%s]:%d;lr>\r\n", remoteIP.String(), remotePortS))
+        } else {
+            sb.WriteString(fmt.Sprintf("Route: <sip:%s:%d;lr>\r\n", remoteIP.String(), remotePortS))
+        }
     }
 
 	// Передаём согласованные/предложенные параметры защиты
@@ -983,7 +1018,9 @@ func (c *SIPClient) Send200OKForMessage(headers map[string]string) error {
 		portS := initialLocalPortS
 		if portC == 0 { portC = c.LocalPort }
 		if portS == 0 { portS = c.LocalPort + 1 }
-		sb.WriteString(fmt.Sprintf("Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d\r\n", initialLocalSpiC, initialLocalSpiS, portC, portS))
+		// Передадим оба варианта (null и aes-cbc)
+		sb.WriteString(fmt.Sprintf("Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d, ", initialLocalSpiC, initialLocalSpiS, portC, portS))
+		sb.WriteString(fmt.Sprintf("ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=%d;spi-s=%d;port-c=%d;port-s=%d\r\n", initialLocalSpiC, initialLocalSpiS, portC, portS))
 	}
 	if c.SecurityVerify != "" {
 		sb.WriteString("Security-Verify: ")
@@ -1137,7 +1174,11 @@ func (c *SIPClient) SendSmsRpAck(reqURI string, headers map[string]string, origi
 	if c.ServiceRoute != "" {
         sb.WriteString(fmt.Sprintf("Route: %s\r\n", c.ServiceRoute))
     } else {
-        sb.WriteString(fmt.Sprintf("Route: <sip:[%s]:%d;lr>\r\n", remoteIP.String(), remotePortS))
+        if remoteIP.To4() == nil {
+            sb.WriteString(fmt.Sprintf("Route: <sip:[%s]:%d;lr>\r\n", remoteIP.String(), remotePortS))
+        } else {
+            sb.WriteString(fmt.Sprintf("Route: <sip:%s:%d;lr>\r\n", remoteIP.String(), remotePortS))
+        }
     }
 
 	sb.WriteString("Supported: path, 100rel, replaces\r\n")
@@ -1495,13 +1536,16 @@ func Parse401Response(response *SIPResponse, debug bool) (*AuthParams, error) {
 		}
 	}
 	
-	// Парсим Path для получения удалённого IP
-	if path, ok := response.Headers["Path"]; ok {
-		re := regexp.MustCompile(`sip:\[([0-9A-Fa-f:]+)\]`)
-		if matches := re.FindStringSubmatch(path); len(matches) > 1 {
-			params.RemoteIP = matches[1]
-		}
-	}
+    // Парсим Path для получения удалённого IP (IPv6 и IPv4)
+    if path, ok := response.Headers["Path"]; ok {
+        re6 := regexp.MustCompile(`sip:\[([0-9A-Fa-f:]+)\]`)
+        re4 := regexp.MustCompile(`sip:([0-9]{1,3}(?:\.[0-9]{1,3}){3})`)
+        if m := re6.FindStringSubmatch(path); len(m) > 1 {
+            params.RemoteIP = m[1]
+        } else if m := re4.FindStringSubmatch(path); len(m) > 1 {
+            params.RemoteIP = m[1]
+        }
+    }
 	// Сохраним Service-Route (для Route)
 	if sr, ok := response.Headers["Service-Route"]; ok {
 		params.ServiceRoute = sr

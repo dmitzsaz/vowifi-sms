@@ -49,10 +49,16 @@ func main() {
 	if *pcscfAddrPtr == "" {
 		log.Fatalf("P-CSCF is required")
 	}
-	pcscfAddr = *pcscfAddrPtr
+    pcscfAddr = *pcscfAddrPtr
 	debug = *debugPtr
 
-	pcscfAddr = "[" + pcscfAddr + "]:5060"
+    // Соберём адрес P-CSCF с портом: IPv6 в [..], IPv4 без скобок
+    host := pcscfAddr
+    if strings.Contains(host, ":") && !strings.Contains(host, "]") {
+        pcscfAddr = "[" + host + "]:5060"
+    } else if !strings.Contains(host, "]") {
+        pcscfAddr = host + ":5060"
+    }
 
 	imsi, mcc, mnc, _ := getIMSI()
 
@@ -72,8 +78,23 @@ func main() {
 		}
 	}
 	
-	// Получаем локальный IP с tun23
-	localIP, err := getLocalIPFromInterface("tun23")
+    // Определяем семейство удалённого адреса и выбираем локальный IP того же семейства
+	var err error
+    rawHost := *pcscfAddrPtr
+    remoteIP := net.ParseIP(rawHost)
+    var localIP string
+    if remoteIP != nil && remoteIP.To4() == nil {
+        // IPv6
+        localIP, err = getLocalIPFromInterface("tun23")
+    } else {
+        // IPv4 (или неизвестно) — пробуем IPv4
+        localIP, err = getLocalIPv4FromInterface("tun23")
+        if err != nil {
+            // fallback: попробуем IPv6
+            localIP, err = getLocalIPFromInterface("tun23")
+        }
+    }
+	
 	if err != nil {
 		log.Fatalf("Error getting IP from tun23: %v", err)
 	}
@@ -162,7 +183,7 @@ func main() {
 		// Передаем предложенные локальные SPI в менеджер
 		ipsec.ProposedLocalSpiC = localSpiC
 		ipsec.ProposedLocalSpiS = localSpiS
-		secParams, err := ipsec.SetupIPSec(authResult.IK, authParams.SecurityServer)
+        secParams, err := ipsec.SetupIPSec(authResult.IK, authResult.CK, authParams.SecurityServer)
 		if err != nil {
 			log.Fatalf("Error setting up IPSec: %v", err)
 		}
@@ -459,4 +480,23 @@ func getLocalIPFromInterface(ifaceName string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("IPv6 address not found on interface %s", ifaceName)
+}
+
+func getLocalIPv4FromInterface(ifaceName string) (string, error) {
+    iface, err := net.InterfaceByName(ifaceName)
+    if err != nil {
+        return "", err
+    }
+    addrs, err := iface.Addrs()
+    if err != nil {
+        return "", err
+    }
+    for _, addr := range addrs {
+        if ipnet, ok := addr.(*net.IPNet); ok {
+            if ip := ipnet.IP.To4(); ip != nil {
+                return ip.String(), nil
+            }
+        }
+    }
+    return "", fmt.Errorf("IPv4 address not found on interface %s", ifaceName)
 }
